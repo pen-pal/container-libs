@@ -9,7 +9,9 @@ package storage
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
+	"os"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -418,4 +420,45 @@ func TestGetManifestNoFallbackForCImagePulledLayout(t *testing.T) {
 	src.perInstanceMu.Unlock()
 	assert.Equal(t, 0, cacheLen,
 		"findOrCachePerInstanceImage must NOT run when s.image already carries the per-instance data")
+}
+
+// TestGetManifestFallbackReturnsOriginalErrorWhenNoCandidate covers the case where
+// a manifest-list image record references an instance digest that has no matching
+// per-platform image record anywhere in the store. The fallback search should turn
+// up empty, the original ErrNotExist-wrapped error from store.ImageBigData should
+// propagate (via errors.Is), and the negative result should be cached as nil so
+// repeated lookups don't re-scan the store.
+func TestGetManifestFallbackReturnsOriginalErrorWhenNoCandidate(t *testing.T) {
+	store := newStore(t)
+
+	// Manifest list pointing at a digest no image in the store actually has.
+	orphanDigest := digest.Digest("sha256:000000000000000000000000000000000000000000000000000000000000ffff")
+	listBytes := makeManifestList([]struct {
+		Digest digest.Digest
+		Size   int64
+		OS     string
+		Arch   string
+	}{
+		{orphanDigest, 100, "linux", "arm64"},
+	})
+	_, _ = putImage(t, store, []string{"localhost/orphan:latest"}, listBytes, nil)
+
+	ref, err := Transport.ParseReference("localhost/orphan:latest")
+	require.NoError(t, err)
+	rawSrc, err := ref.NewImageSource(context.Background(), nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = rawSrc.Close() })
+
+	_, _, err = rawSrc.GetManifest(context.Background(), &orphanDigest)
+	require.Error(t, err, "expected error when no per-platform image carries the instance digest")
+	assert.True(t, errors.Is(err, os.ErrNotExist),
+		"original ErrNotExist must propagate through the wrapper; got: %v", err)
+
+	// The negative result must be cached so the fallback doesn't re-scan on every read.
+	src := rawSrc.(*storageImageSource)
+	src.perInstanceMu.Lock()
+	cached, exists := src.perInstance[orphanDigest]
+	src.perInstanceMu.Unlock()
+	assert.True(t, exists, "negative result for unknown instance digest must be cached")
+	assert.Nil(t, cached, "cached negative result must be nil (sentinel for 'searched, found nothing')")
 }
