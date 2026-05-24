@@ -351,3 +351,71 @@ func TestGetSignaturesWithFormatFallback(t *testing.T) {
 	// about which image the routing landed on.
 	_ = perPlatformImg
 }
+
+// TestGetManifestNoFallbackForCImagePulledLayout exercises the layout produced by
+// c/image's own destination when it pulls a multi-arch image: each per-platform
+// image record carries both its own manifest as default big-data AND the manifest
+// list as digest-keyed big-data. The repo tag points at one of those per-platform
+// records (not at a separate manifest-list image record).
+//
+// With that shape, every per-instance read on s.image.ID succeeds directly, and
+// the new findOrCachePerInstanceImage fallback must NOT run. This guards against
+// regressing the common case while fixing the buildah-style layout.
+func TestGetManifestNoFallbackForCImagePulledLayout(t *testing.T) {
+	store := newStore(t)
+
+	cfg := []byte(`{"architecture":"arm64","os":"linux"}`)
+	perPlatformMan := makePerInstanceManifest(cfg)
+	perPlatformDigest := digest.Canonical.FromBytes(perPlatformMan)
+
+	listBytes := makeManifestList([]struct {
+		Digest digest.Digest
+		Size   int64
+		OS     string
+		Arch   string
+	}{
+		{perPlatformDigest, int64(len(perPlatformMan)), "linux", "arm64"},
+	})
+	listDigest := digest.Canonical.FromBytes(listBytes)
+
+	// Single image record carrying everything, as c/image's destination produces.
+	perPlatformKey, err := manifestBigDataKey(perPlatformDigest)
+	require.NoError(t, err)
+	listKey, err := manifestBigDataKey(listDigest)
+	require.NoError(t, err)
+	cfgDigest := digest.Canonical.FromBytes(cfg)
+
+	opts := &storage.ImageOptions{
+		BigData: []storage.ImageBigDataOption{
+			{Key: perPlatformKey, Data: perPlatformMan, Digest: perPlatformDigest},
+			{Key: storage.ImageDigestBigDataKey, Data: perPlatformMan, Digest: perPlatformDigest},
+			{Key: listKey, Data: listBytes, Digest: listDigest},
+			{Key: cfgDigest.String(), Data: cfg, Digest: cfgDigest},
+		},
+	}
+	_, err = store.CreateImage("", []string{"localhost/cimage:latest"}, "", "", opts)
+	require.NoError(t, err)
+
+	ref, err := Transport.ParseReference("localhost/cimage:latest")
+	require.NoError(t, err)
+	rawSrc, err := ref.NewImageSource(context.Background(), nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = rawSrc.Close() })
+
+	// Both reads succeed directly off s.image; no fallback needed.
+	got, _, err := rawSrc.GetManifest(context.Background(), &listDigest)
+	require.NoError(t, err)
+	assert.Equal(t, listBytes, got)
+
+	got, _, err = rawSrc.GetManifest(context.Background(), &perPlatformDigest)
+	require.NoError(t, err)
+	assert.Equal(t, perPlatformMan, got)
+
+	// The per-instance cache must remain empty — the fallback was never entered.
+	src := rawSrc.(*storageImageSource)
+	src.perInstanceMu.Lock()
+	cacheLen := len(src.perInstance)
+	src.perInstanceMu.Unlock()
+	assert.Equal(t, 0, cacheLen,
+		"findOrCachePerInstanceImage must NOT run when s.image already carries the per-instance data")
+}
