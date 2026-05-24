@@ -462,3 +462,68 @@ func TestGetManifestFallbackReturnsOriginalErrorWhenNoCandidate(t *testing.T) {
 	assert.True(t, exists, "negative result for unknown instance digest must be cached")
 	assert.Nil(t, cached, "cached negative result must be nil (sentinel for 'searched, found nothing')")
 }
+
+// TestPerInstanceImageCacheStable exercises the cache invariants of
+// findOrCachePerInstanceImage: positive and negative lookups are both cached,
+// repeat calls return the same record pointer (proving no re-scan), and the
+// cache size does not grow on repeat lookups for the same digest.
+func TestPerInstanceImageCacheStable(t *testing.T) {
+	store := newStore(t)
+
+	cfg := []byte(`{"architecture":"arm64","os":"linux"}`)
+	perPlatformMan := makePerInstanceManifest(cfg)
+	_, perPlatformDigest := putImage(t, store, []string{"localhost/inst:latest"}, perPlatformMan, cfg)
+
+	listBytes := makeManifestList([]struct {
+		Digest digest.Digest
+		Size   int64
+		OS     string
+		Arch   string
+	}{
+		{perPlatformDigest, int64(len(perPlatformMan)), "linux", "arm64"},
+	})
+	_, _ = putImage(t, store, []string{"localhost/test:latest"}, listBytes, nil)
+
+	ref, err := Transport.ParseReference("localhost/test:latest")
+	require.NoError(t, err)
+	rawSrc, err := ref.NewImageSource(context.Background(), nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = rawSrc.Close() })
+	src := rawSrc.(*storageImageSource)
+
+	// First positive lookup populates the cache.
+	_, _, err = rawSrc.GetManifest(context.Background(), &perPlatformDigest)
+	require.NoError(t, err)
+
+	src.perInstanceMu.Lock()
+	require.Equal(t, 1, len(src.perInstance))
+	firstPtr := src.perInstance[perPlatformDigest]
+	src.perInstanceMu.Unlock()
+	require.NotNil(t, firstPtr, "first lookup should cache a non-nil per-platform image")
+
+	// Repeat calls must reuse the cached pointer (no fresh ImagesByDigest call).
+	for i := 0; i < 5; i++ {
+		_, _, err := rawSrc.GetManifest(context.Background(), &perPlatformDigest)
+		require.NoError(t, err)
+	}
+	src.perInstanceMu.Lock()
+	assert.Equal(t, 1, len(src.perInstance), "cache should not grow on repeat lookups")
+	assert.Same(t, firstPtr, src.perInstance[perPlatformDigest],
+		"cache should return the same *storage.Image on each hit, proving no re-fetch from the store")
+	src.perInstanceMu.Unlock()
+
+	// A miss for an unrelated instance digest must also be cached (as nil) — the
+	// negative-cache contract from the previous test, exercised here through
+	// repeated misses to confirm size growth is bounded.
+	bogus := digest.Digest("sha256:000000000000000000000000000000000000000000000000000000000000bbbb")
+	for i := 0; i < 3; i++ {
+		_, _, _ = rawSrc.GetManifest(context.Background(), &bogus)
+	}
+	src.perInstanceMu.Lock()
+	cachedBogus, existsBogus := src.perInstance[bogus]
+	totalSize := len(src.perInstance)
+	src.perInstanceMu.Unlock()
+	assert.True(t, existsBogus, "negative result must be cached")
+	assert.Nil(t, cachedBogus, "negative entry must be nil")
+	assert.Equal(t, 2, totalSize, "cache size after 1 hit + 1 miss should be 2, not more")
+}
